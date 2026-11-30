@@ -71,7 +71,8 @@ async function caseRoundRobin() {
   const dir = mkdtempSync(path.join(os.tmpdir(), 'cf-opt-'));
   mkdirSync(path.join(dir, 'state'), { recursive: true });
   const port = await freePort();
-  const accs = mkAccounts(4).map((a) => ({ ...a, baseUrl: mock.baseUrl }));
+  // 复刻生产形态：前三个账号同分（应 1:1:1 轮询），第四个最低优先（不应被选）
+  const accs = mkAccounts(4).map((a, i) => ({ ...a, baseUrl: mock.baseUrl, ...(i === 3 ? { priority: -10, maxConcurrent: 1 } : {}) }));
   const cfg = {
     schemaVersion: 1,
     server: { host: '127.0.0.1', port, adminToken: 'test-admin', debug: false },
@@ -118,16 +119,16 @@ async function caseRoundRobin() {
       if (last) dist[last.account] = (dist[last.account] || 0) + 1;
     }
     const values = Object.values(dist);
-    const spread = values.length;
+    const top = ['r-a', 'r-b', 'r-c'].map((k) => dist[k] || 0);
     ok(
-      '打平轮询：12 次空闲请求均摊到多个账号',
-      spread >= 3 && Math.max(...values) <= 6,
+      '打平轮询：同分组内 1:1:1，最低优先账号不参与',
+      Math.max(...top) - Math.min(...top) <= 1 && (dist['r-d'] || 0) === 0,
       `分布=${JSON.stringify(dist)}`,
     );
   } finally {
     child.kill();
     await mock.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
@@ -200,7 +201,7 @@ async function caseClientAbortAndRetcode() {
   } finally {
     child.kill();
     await mock.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
@@ -254,13 +255,41 @@ async function case5xxBurst() {
   } finally {
     child.kill();
     await mock.close();
-    rmSync(dir, { recursive: true, force: true });
+    rmSync(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 100 });
   }
 }
 
 await caseRoundRobin();
 await caseClientAbortAndRetcode();
 await case5xxBurst();
+
+// ---- 2) load 按全池最大并发归一 ----
+{
+  const { AccountSelector } = await import('../lib/pool.mjs');
+  const selector = new AccountSelector({
+    config: {
+      selection: {
+        weights: { headroom: 1, health: 0.5, load: 0.5, priority: 0.2, preferred: 0.3, sessions: 0.5 },
+        stickyScoreFactor: 0.6,
+      },
+    },
+    logger: null,
+    pool: { list: () => [], isQuotaExemptModel: () => true },
+    quota: { headroom: () => 1 },
+    affinity: null,
+    alerts: null,
+  });
+  const mk = (id, maxConcurrent) => ({ id, maxConcurrent, leases: 1, health: 'ready', priority: 0, preferred: false });
+  const big = mk('acc-a', 3);
+  const small = mk('acc-b', 2);
+  const sameDenom = selector.score(big, { quotaExempt: true, loadDenominator: 3 }) === selector.score(small, { quotaExempt: true, loadDenominator: 3 });
+  const oldSemantics = selector.score(big, { quotaExempt: true }) > selector.score(small, { quotaExempt: true });
+  ok(
+    'load 按全池最大并发归一：同等租约下容量小的账号不再被压分',
+    sameDenom && oldSemantics,
+    `归一后同分=${sameDenom}，旧语义偏向大容量=${oldSemantics}`,
+  );
+}
 
 const failed = results.filter((r) => !r.pass);
 console.log(`\n结果：${results.length - failed.length}/${results.length} 通过`);
