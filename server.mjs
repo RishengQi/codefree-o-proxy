@@ -107,6 +107,43 @@ function secondsUntil(ts) {
   return s > 0 ? s : undefined;
 }
 
+/**
+ * 上游可能用 HTTP 200 包裹业务错误（典型：模型下架时返回 {"retCode":9}）。
+ * 返回 Error 表示本次尝试应判失败；返回 null 表示是正常响应体。
+ */
+function detectUpstreamBusinessError(text, model) {
+  if (!text) return null;
+  let parsed;
+  try {
+    parsed = JSON.parse(text);
+  } catch {
+    return null;
+  }
+  if (!parsed || typeof parsed !== 'object') return null;
+  if (parsed.retCode !== undefined && Number(parsed.retCode) !== 0) {
+    const code = String(parsed.retCode);
+    // retCode=9 是上游"模型不可用/已下架"：按模型级封禁处理，不要把账号打成 5xx 冷却
+    if (Number(parsed.retCode) === 9 && model) return new ModelNotFoundError(model);
+    return new UpstreamError(
+      `CodeFree 调用失败：retCode=${code}${parsed.msg ? ' ' + parsed.msg : ''}`,
+      502,
+      text.slice(0, 500),
+      code,
+    );
+  }
+  const hasData = Array.isArray(parsed.choices) || Array.isArray(parsed.data);
+  if (!hasData && parsed.error) {
+    const err = parsed.error;
+    return new UpstreamError(
+      `上游业务错误：${err.message || err.code || err.type || 'unknown'}`,
+      502,
+      text.slice(0, 500),
+      String(err.code || err.type || 'upstream_body_error'),
+    );
+  }
+  return null;
+}
+
 // ---------------------------------------------------------------------------
 // 对外路由
 // ---------------------------------------------------------------------------
@@ -280,6 +317,7 @@ async function handleChat(ctx, req, res) {
   const excludeAccounts = new Set();
   let lastFailure = null;
   let attempts = 0;
+  let upstream5xxAttempts = 0;
   chatInFlight.total++;
 
   try {
@@ -389,8 +427,18 @@ async function handleChat(ctx, req, res) {
         }
 
         const contentType = upstreamRes.headers.get('content-type') || (wantStream ? 'text/event-stream' : 'application/json');
+        const isSse = wantStream && contentType.includes('text/event-stream');
 
-        if (wantStream && contentType.includes('text/event-stream')) {
+        // 上游可能用 HTTP 200 包裹业务错误（例如模型下架时返回 {"retCode":9}）。
+        // 这种响应既不是 SSE 也不是 completion，必须在记账前拦下，否则会被当成功原样透传给客户端。
+        let plainText = null;
+        if (!isSse) {
+          plainText = await upstreamRes.text();
+          const businessFailure = detectUpstreamBusinessError(plainText, body.model);
+          if (businessFailure) throw businessFailure;
+        }
+
+        if (isSse) {
           res.writeHead(200, {
             'Content-Type': 'text/event-stream; charset=utf-8',
             'Cache-Control': 'no-cache',
@@ -401,9 +449,17 @@ async function handleChat(ctx, req, res) {
           let streamUsage = null;
           let quotaExhausted = null;
           let businessError = null;
+          /** 上游是否已经真正说完（收到 finish_reason 或 usage）：区分"客户端提前取消"与"收到 [DONE] 后正常断开" */
+          let streamCompleted = false;
           const scanner = new SseFrameScanner((frame) => {
             if (!frame || typeof frame !== 'object') return;
-            if (frame.usage && typeof frame.usage === 'object') streamUsage = frame.usage;
+            if (frame.usage && typeof frame.usage === 'object') {
+              streamUsage = frame.usage;
+              streamCompleted = true;
+            }
+            if (Array.isArray(frame.choices) && frame.choices.some((c) => c && c.finish_reason)) {
+              streamCompleted = true;
+            }
             if (frame.error && typeof frame.error === 'object') businessError = frame.error;
             const signal = extractQuotaSignal(frame);
             if (!signal) return;
@@ -454,9 +510,24 @@ async function handleChat(ctx, req, res) {
               res.write(`data: ${JSON.stringify({ error: payload })}\n\n`);
             } catch {}
           };
-          // 客户端主动断开：不计成功/失败，已通过 abort 取消上游
+          // 客户端主动断开：上游已完成（收到 [DONE]/usage 后 SDK 主动 abort 是常态）→ 按成功记账；
+          // 只有上游没说完就断开（用户取消/前端切换）才不计成功也不计失败。
           if (clientClosed) {
-            ctx.logger?.info('客户端已断开，已取消上游流', { account: account.id, elapsedMs: Date.now() - t0 });
+            if (streamCompleted) {
+              selector.onSuccess(lease, {
+                latencyMs: Date.now() - t0,
+                tokensIn: streamUsage?.prompt_tokens,
+                tokensOut: streamUsage?.completion_tokens,
+              });
+              ctx.logger?.info('客户端已断开（上游已完成，按成功记账）', {
+                account: account.id,
+                elapsedMs: Date.now() - t0,
+                tokensIn: streamUsage?.prompt_tokens,
+                tokensOut: streamUsage?.completion_tokens,
+              });
+            } else {
+              ctx.logger?.info('客户端已断开，已取消上游流', { account: account.id, elapsedMs: Date.now() - t0 });
+            }
             try {
               res.end();
             } catch {}
@@ -532,7 +603,7 @@ async function handleChat(ctx, req, res) {
           return;
         }
 
-        const text = await upstreamRes.text();
+        const text = plainText ?? (await upstreamRes.text());
         try {
           const parsed = JSON.parse(text);
           const signal = extractQuotaSignal(parsed);
@@ -563,18 +634,34 @@ async function handleChat(ctx, req, res) {
       } catch (e) {
         lastFailure = e;
         const cls = selector.onFailure(lease, e);
-        // 鉴权类失败：同账号刷新后已重试仍失败，直接排除该账号
-        if (cls?.kind === 'auth' || cls?.kind === 'quota' || cls?.kind === 'rate-limit') {
-          excludeAccounts.add(account.id);
-        } else {
-          excludeAccounts.add(account.id);
+        // 客户端主动断开：不排除账号、不重试、不告警，直接收尾（正常取消 ≠ 账号故障）
+        if (cls?.kind === 'client_abort') {
+          try {
+            if (!res.headersSent) res.end();
+          } catch {}
+          return;
         }
+        // 鉴权类失败：同账号刷新后已重试仍失败，直接排除该账号
+        excludeAccounts.add(account.id);
         ctx.logger?.warn('本次尝试失败，准备切换账号', {
           account: account.id,
           kind: cls?.kind,
           error: String(e?.message || e).slice(0, 200),
+          // 5xx 带上上游响应体摘要，便于区分网关超时 / 模型侧错误 / 业务 retCode
+          detail: e?.body ? String(e.body).replace(/\s+/g, ' ').slice(0, 300) : undefined,
           attempted: attempts,
         });
+        // 同一次请求连续多个账号 5xx：判定上游级抖动，立即返回，避免把整池账号逐个冷却放大故障
+        if (cls?.kind === 'upstream5xx') {
+          upstream5xxAttempts++;
+          if (upstream5xxAttempts >= 2) {
+            ctx.logger?.warn('连续多个账号上游 5xx，判定上游整体抖动，停止换号重试', {
+              attempts,
+              upstream5xxAttempts,
+            });
+            break;
+          }
+        }
       } finally {
         lease.release();
       }
@@ -615,6 +702,13 @@ async function loadProviderCatalog(ctx, { force = false } = {}) {
         for (const [modelId, model] of Object.entries(models)) {
           if (!byModelId.has(modelId)) byModelId.set(modelId, { ...model, provider: p?.name || p?.id || '' });
         }
+      }
+      // 上游偶发返回空目录（{"providers":[]}）：不要用空结果覆盖已有可用缓存，只延后重试
+      if (summary.length === 0 && providersCache.data?.providers?.length) {
+        logger?.info('modelproviders 返回空目录，保留旧缓存', { kept: providersCache.data.providers.length });
+        providersCache.at = Date.now();
+        providersCache.error = 'empty_catalog';
+        return providersCache.data;
       }
       providersCache.at = Date.now();
       providersCache.data = { providers: summary, byModelId, rawCount: providers.length };

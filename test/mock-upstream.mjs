@@ -165,6 +165,8 @@ export function startMockUpstream({ accounts } = {}) {
       const mode = acc.chat || 'ok';
       if (mode === '401') return send(401, { error: 'unauthorized' });
       if (mode === '500') return send(500, { error: 'internal' });
+      if (mode === '502') return send(502, { error: 'bad gateway' });
+      if (mode === 'retcode9') return send(200, { retCode: 9 });
       if (mode === '429-retry') {
         return send(429, { error: 'rate limited' }, { 'Retry-After': '120' });
       }
