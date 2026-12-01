@@ -23,3 +23,4 @@ scripts/export-public.local.json
 
 # Python ??
 __pycache__/
+config.json.bak.*
