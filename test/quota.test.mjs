@@ -132,3 +132,36 @@ test('recordProbe：缺失窗口不再沿用旧状态', () => {
   assert.ok(svc.get('acc-a').windows['5H']);
   assert.equal(svc.get('acc-a').windows['7D'], undefined, '探测响应缺失的窗口应被移除');
 });
+
+test('headroom：两窗口 NOT_STARTED 视为额度全满（1），无窗口才用 assume', () => {
+  const svc = new QuotaService({
+    config: { quota: { assumeUnknownHeadroom: 0.5, probe: { hourlyBudget: 10 } } },
+    logger: null,
+  });
+  // 本周期尚未消耗：5H/7D 都是 NOT_STARTED，used=0 —— 不能压成 0.5，否则新号会被轮询饿死
+  svc.recordProbe('acc-new', {
+    windows: {
+      '5H': { period: '5H', usagePercent: 0, used: 0, limit: 200000000, status: 'NOT_STARTED', remaining: 200000000 },
+      '7D': { period: '7D', usagePercent: 0, used: 0, limit: 800000000, status: 'NOT_STARTED', remaining: 800000000 },
+    },
+    quotaStatus: 'ACTIVE',
+    enforced: true,
+    bypassed: false,
+  });
+  assert.equal(svc.headroom('acc-new'), 1);
+
+  // 已开始消耗：按余量计算
+  svc.recordProbe('acc-used', {
+    windows: {
+      '5H': { period: '5H', usagePercent: 50, used: 50, limit: 100, status: 'ACTIVE' },
+      '7D': { period: '7D', usagePercent: 10, used: 10, limit: 100, status: 'ACTIVE' },
+    },
+    quotaStatus: 'ACTIVE',
+    enforced: true,
+    bypassed: false,
+  });
+  assert.equal(svc.headroom('acc-used'), 0.5);
+
+  // 无快照：保守值
+  assert.equal(svc.headroom('acc-missing'), 0.5);
+});
