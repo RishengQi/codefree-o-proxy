@@ -1034,6 +1034,31 @@ test('账号被服务端管控触发 webhook', async () => {
   }
 });
 
+test('上游额度服务降级（REDIS_UNAVAILABLE）不误报账号被管控', async () => {
+  const hook = await startAlertHook();
+  const env = await setup({
+    quotaProbe: true,
+    alert: { enabled: true, webhookUrl: hook.url, cooldownMs: 1000 },
+    accounts: {
+      'r-a': { accessToken: 'tok-a', userId: '111', quotaStatus: 'DEGRADED', statusReason: 'REDIS_UNAVAILABLE', fiveHour: null, sevenDay: null },
+      'r-b': { accessToken: 'tok-b', userId: '222', quotaStatus: 'DEGRADED', statusReason: 'REDIS_UNAVAILABLE', fiveHour: null, sevenDay: null },
+    },
+  });
+  try {
+    const probe = await (await env.admin('/admin/quota/probe', { method: 'POST' })).json();
+    const snap = probe.results?.find((r) => r.id === 'acc-a')?.snapshot;
+    assert.equal(snap?.quotaStatus, 'DEGRADED');
+    assert.equal(snap?.statusReason, 'REDIS_UNAVAILABLE');
+    // 给告警评估/发送留出时间窗口，确认没有发出“账号被管控”误报
+    await new Promise((r) => setTimeout(r, 400));
+    const controlMsgs = hook.captured.filter((b) => alertContent(b).includes('账号被管控'));
+    assert.equal(controlMsgs.length, 0, `不应触发账号被管控告警，实际收到 ${controlMsgs.length} 条`);
+  } finally {
+    await env.close();
+    await hook.close();
+  }
+});
+
 test('上游 5xx 触发账号异常 webhook', async () => {
   const hook = await startAlertHook();
   const env = await setup({
