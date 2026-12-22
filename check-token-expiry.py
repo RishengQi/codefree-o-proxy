@@ -1,19 +1,20 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
 """
-CodeFree-O refresh token 到期巡检（每日定时，剩余 < 2 天或已过期时企微提醒）
+CodeFree-O 账号池 refresh token 到期巡检（每日定时；剩余 < 2 天或已过期时企微提醒）
 
 用法:
   python3 check-token-expiry.py                # 正常巡检（可发告警）
   python3 check-token-expiry.py --dry-run      # 只打印，不发企微
   python3 check-token-expiry.py --days 2       # 阈值天数（默认 2）
-  python3 check-token-expiry.py --webhook KEY  # 指定企微机器人 key
 
-数据来源: /opt/codefree-o-proxy/.auth-state.json（代理刷新成功后写入）
-          回退 ~/.codefree-o/.local/share/codefree.json
-重复告警抑制: 同一到期时间 20 小时内只提醒一次（状态存 .expiry-alert.json）
+数据来源（按优先级）:
+  1. <脚本目录>/state/accounts/*.json            账号池轮换结果（isolated / mirror 均有）
+  2. ~/.codefree-o/.local/share/codefree.json    单账号 / 遗留登录态，仅回退
+以所有账号中最早的到期时间作为告警依据；同一到期时间 20 小时内只提醒一次。
 """
 import argparse
+import glob
 import http.client
 import json
 import os
@@ -23,10 +24,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 BASE_DIR = os.path.dirname(os.path.abspath(__file__))
-STATE_FILES = [
-    os.path.join(BASE_DIR, ".auth-state.json"),
-    os.path.expanduser("~/.codefree-o/.local/share/codefree.json"),
-]
+ACCOUNT_DIR = os.path.join(BASE_DIR, "state", "accounts")
+LEGACY_AUTH_FILE = os.path.expanduser("~/.codefree-o/.local/share/codefree.json")
 # 固定为脚本同目录下的常量文件名；with_name 不接受路径分隔符，避免路径穿越
 ALERT_STATE = Path(__file__).resolve().with_name(".expiry-alert.json")
 DEFAULT_WEBHOOK = os.environ.get("CODEFREE_ALERT_WEBHOOK", "")
@@ -38,20 +37,43 @@ def log(msg):
     print(f"{datetime.now(BJ).strftime('%Y-%m-%d %H:%M:%S')} [CodeFreeToken巡检] {msg}", flush=True)
 
 
+def _read_exp(path):
+    """读取单个凭据文件的到期时间；失败返回 None。"""
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+        exp = data.get("refreshCfTokenExpiresAt")
+        if not exp:
+            return None
+        user_id = str(data.get("userId") or "")
+        return {
+            "file": path,
+            "expiresAt": int(exp),
+            "userId": user_id,
+            "label": os.path.basename(path) + (f"(user {user_id})" if user_id else ""),
+        }
+    except FileNotFoundError:
+        return None
+    except Exception as exc:
+        log(f"读取 {path} 失败: {exc}")
+        return None
+
+
 def load_expiry():
-    """返回 (expiresAt_ms, 来源文件)"""
-    for path in STATE_FILES:
-        try:
-            with open(path, "r", encoding="utf-8") as fh:
-                data = json.load(fh)
-            exp = data.get("refreshCfTokenExpiresAt")
-            if exp:
-                return int(exp), path
-        except FileNotFoundError:
-            continue
-        except Exception as exc:
-            log(f"读取 {path} 失败: {exc}")
-    return None, None
+    """返回 (最早到期 ms, 来源文件, 全部账号明细)"""
+    items = []
+    for p in sorted(glob.glob(os.path.join(ACCOUNT_DIR, "*.json"))):
+        it = _read_exp(p)
+        if it:
+            items.append(it)
+    if not items:
+        it = _read_exp(LEGACY_AUTH_FILE)
+        if it:
+            items.append(it)
+    if not items:
+        return None, None, []
+    items.sort(key=lambda x: x["expiresAt"])
+    return items[0]["expiresAt"], items[0]["file"], items
 
 
 def send_wecom(key, text):
@@ -79,17 +101,21 @@ def main():
         log("提示：建议使用环境变量 CODEFREE_ALERT_WEBHOOK，避免 --webhook 出现在命令历史/进程列表")
     webhook = args.webhook if args.webhook is not None else DEFAULT_WEBHOOK
 
-    expires_at, source = load_expiry()
+    expires_at, source, items = load_expiry()
     if not expires_at:
-        log("未找到 refreshCfTokenExpiresAt（认证文件缺失？），跳过")
+        log(f"未找到 refreshCfTokenExpiresAt（{ACCOUNT_DIR}/*.json 与 {LEGACY_AUTH_FILE} 均不可读），跳过")
         return 1
 
-    now = datetime.now(timezone.utc)
     exp_dt = datetime.fromtimestamp(expires_at / 1000, BJ)
     remain = exp_dt - datetime.now(BJ)
     remain_h = remain.total_seconds() / 3600
     state = "已过期" if remain_h <= 0 else f"剩余 {remain_h:.1f} 小时"
-    log(f"refresh token 到期时间 {exp_dt.strftime('%Y-%m-%d %H:%M:%S')}（北京），{state}；来源 {source}")
+    detail = "；".join(
+        f"{i['label']} -> {datetime.fromtimestamp(i['expiresAt'] / 1000, BJ).strftime('%m-%d %H:%M')}"
+        for i in items
+    )
+    log(f"账号 {len(items)} 个；最早到期 {exp_dt.strftime('%Y-%m-%d %H:%M:%S')}（北京），{state}；来源 {source}")
+    log(f"明细: {detail}")
 
     if remain_h > args.days * 24:
         log(f"剩余超过 {args.days:g} 天，无需提醒")
@@ -97,7 +123,8 @@ def main():
 
     # 重复告警抑制：同一到期时间 20 小时内只提醒一次
     try:
-        prev = json.loads(ALERT_STATE.read_text(encoding="utf-8"))
+        with open(ALERT_STATE, "r", encoding="utf-8") as fh:
+            prev = json.load(fh)
     except Exception:
         prev = {}
     last_at = prev.get("lastAlertAt", 0)
@@ -106,17 +133,21 @@ def main():
         log("同一到期时间已在 20 小时内提醒过，跳过")
         return 0
 
-    title = "【CodeFree 通道告警】CodeFree-O 登录凭据已过期" if remain_h <= 0 else "【CodeFree 通道预警】CodeFree-O 登录凭据即将过期"
+    title = "【CodeFree 通道告警】账号池登录凭据已过期" if remain_h <= 0 else "【CodeFree 通道预警】账号池登录凭据即将过期"
     text = (
         f"{title}\n"
-        f"到期时间：{exp_dt.strftime('%Y-%m-%d %H:%M')}（北京）\n"
+        f"最早到期：{exp_dt.strftime('%Y-%m-%d %H:%M')}（北京）\n"
         f"当前状态：{state}\n"
-        f"影响：走 codefree provider 的会话（如 <pi-bot> 机器人）将返回 401 auth_expired\n"
-        f"处理：在 CodeFree-O 客户端重新登录，然后 systemctl restart codefree-o-proxy"
+        f"账号明细：{detail}\n"
+        f"影响：走 codefree provider 的会话（pi-web / 企微机器人）将返回 401 auth_expired\n"
+        f"处理：在该账号的 CodeFree-O 桌面端重新登录 → 导出 codefree.json 覆盖 "
+        f"{BASE_DIR}/secrets/ 对应文件 → 删除 state/accounts/<id>.json → "
+        f"systemctl restart codefree-o-proxy"
     )
     if args.dry_run:
         log("[dry-run] 将推送:\n" + text)
         return 0
+
     if not webhook:
         log("未配置企微 webhook（CODEFREE_ALERT_WEBHOOK 或 --webhook），跳过推送")
         return 0
@@ -124,11 +155,9 @@ def main():
     resp = send_wecom(webhook, text)
     log(f"企微推送返回: {resp}")
     if '"errcode":0' in resp.replace(" ", ""):
-        ALERT_STATE.write_text(
-            json.dumps({"lastAlertAt": int(datetime.now().timestamp() * 1000),
-                        "lastAlertExpiresAt": expires_at}),
-            encoding="utf-8",
-        )
+        with open(ALERT_STATE, "w", encoding="utf-8") as fh:
+            json.dump({"lastAlertAt": int(datetime.now().timestamp() * 1000),
+                       "lastAlertExpiresAt": expires_at}, fh)
     else:
         log("企微推送未成功，状态不更新（下次会重试）")
         return 1
